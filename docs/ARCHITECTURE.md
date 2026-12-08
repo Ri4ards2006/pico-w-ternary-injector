@@ -1,3 +1,5 @@
+English | [简体中文](zh-CN/ARCHITECTURE.md)
+
 # Architecture: DMA + PIO data flow
 
 ## Tasks (single thread-mode embassy executor)

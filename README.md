@@ -1,3 +1,5 @@
+English | [简体中文](README.zh-CN.md)
+
 # pico-w-ternary-injector
 
 Wireless high-speed bridge for the **Tang Nano 9K** ternary accelerator.
@@ -79,36 +81,48 @@ Requirements: Rust ≥ 1.85 with `thumbv6m-none-eabi`, `probe-rs`, a SWD probe
 rustup target add thumbv6m-none-eabi
 cargo install probe-rs-tools --locked
 
-cp .env.example .env        # fill in WIFI_SSID / WIFI_PSK (git-ignored)
+cp .env.example .env        # fill in WIFI_SSID / WIFI_PSK (optional TCP_PORT=7878, AUTH_TOKEN; git-ignored)
 cargo run --release         # build, flash over SWD, stream defmt logs via RTT
 ```
 
-The DHCP lease and port are printed over RTT. Stream a packed weight file:
+The DHCP lease and port are printed over RTT. Each TCP payload is wrapped in a
+12-byte `T3IN` v1 frame header (`magic[4]`, `version=1`, `flags=0`,
+`token_len: u16 LE`, `payload_len: u32 LE` ≤ 64 KiB, optional pre-shared token,
+then raw 2B1T payload):
 
 ```sh
-nc -N <pico-ip> 7878 < weights.2b1t
+python3 -c 'import struct,sys; d=open("weights.2b1t","rb").read(); t=b""; sys.stdout.buffer.write(struct.pack("<4sBBHI",b"T3IN",1,0,len(t),len(d))+t+d)' | nc -N <pico-ip> 7878
 ```
 
 Host-side unit tests (wire model, PIO machine code, divider math):
 
 ```sh
 cargo test-host
+# On macOS / ARM64 Linux hosts:
+cargo test --lib --target "$(rustc -vV | awk '/host:/ {print $2}')"
 ```
 
 ## Layout
 
 ```
-src/main.rs        WiFi, DHCP, TCP server, block queue, task wiring
-src/pio_logic.rs   PIO program, timing constants, state-machine driver
-src/wire.rs        2B1T reference model + alignment helpers (host-tested)
-build.rs           linker scripts + compile-time config from env / .env
-cyw43-firmware/    CYW43439 firmware/CLM/NVRAM (Infineon permissive licence)
+src/lib.rs            host-testable core module exports (wire, protocol, pio_logic)
+src/main.rs           WiFi, DHCP, TCP server, block queue, task wiring
+src/pio_logic.rs      PIO program, timing constants, state-machine driver
+src/protocol.rs       TCP frame validation + optional pre-shared token auth (host-tested)
+src/wire.rs           2B1T reference model + alignment helpers (host-tested)
+build.rs              linker scripts + compile-time config from env / .env
+cyw43-firmware/       CYW43439 firmware/CLM/NVRAM (Infineon permissive licence)
 docs/ARCHITECTURE.md  DMA + PIO data flow
 ```
 
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full DMA + PIO data-flow architecture.
+
 ## OpSec
 
-No SSIDs, passphrases, IPs or hostnames live in the tree. Credentials are
-injected by `build.rs` from the environment or the git-ignored `.env` and end
-up only in the firmware image under `target/` (also git-ignored).
-The TCP endpoint is unauthenticated — run it only on a trusted LAN segment.
+No SSIDs, passphrases, IPs, tokens or hostnames live in the tree. Credentials
+are injected by `build.rs` from the environment or the git-ignored `.env` and
+end up only in the firmware image under `target/` (also git-ignored).
+The TCP endpoint enforces strict `T3IN` frame validation (rejecting malformed,
+empty, truncated, or > 64 KiB frames before emitting any trits) and supports an
+optional compile-time pre-shared token via `AUTH_TOKEN` (empty by default for
+backward-compatible isolated bench LANs; set a secret token when sharing a LAN).
