@@ -24,6 +24,7 @@ pub const PIO_CLOCK_DIVIDER: u16 = 5;
 
 /// SM clock for a given integer divider.
 pub const fn sm_clock_hz(div: u16) -> u32 {
+    assert!(div >= 1, "PIO clock divider must be >= 1");
     SYS_CLK_HZ / div as u32
 }
 
@@ -136,11 +137,27 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unusual_byte_groupings)]
     fn program_machine_code_matches_hand_assembly() {
         // OUT  = 011 | side(1b) delay(4b) | dest PINS=000 | bitcount=00010
         // NOP  = MOV Y,Y = 101 | side delay | dest Y=010 | op 00 | src Y=010
         let p = program();
         assert_eq!(p.code[0], 0b011_0_0001_000_00010); // 0x6102
         assert_eq!(p.code[1], 0b101_1_0001_010_00_010); // 0xB142
+    }
+
+    #[test]
+    #[should_panic(expected = "PIO clock divider must be >= 1")]
+    fn sm_clock_hz_rejects_zero_divider() {
+        let _ = sm_clock_hz(0);
+    }
+
+    #[test]
+    fn divider_boundary_matches_fpga_2ff_budget() {
+        const TWO_FPGA_CLKS_PS: u32 = 2 * 37_037;
+        assert!(2 * sm_cycle_ps(4) < TWO_FPGA_CLKS_PS);
+        assert!(2 * sm_cycle_ps(5) >= TWO_FPGA_CLKS_PS);
+        // Max u16 divider must not overflow u32 picosecond conversion.
+        assert!(sm_cycle_ps(u16::MAX) > 0);
     }
 }

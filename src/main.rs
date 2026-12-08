@@ -18,8 +18,11 @@ use embassy_rp::pio::{InterruptHandler, Pio};
 use embassy_rp::{bind_interrupts, dma};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::zerocopy_channel::{Channel, Receiver, Sender};
-use embassy_time::Duration;
+use embassy_time::{Duration, Timer};
 use pico_w_ternary_injector::pio_logic::{self, TernaryInjector};
+use pico_w_ternary_injector::protocol::{
+    self, FRAME_HEADER_LEN, FrameHeader, MAX_FRAME_BYTES, MAX_TOKEN_LEN,
+};
 use pico_w_ternary_injector::wire::{self, BYTES_PER_WORD};
 use static_cell::{ConstStaticCell, StaticCell};
 use {defmt_rtt as _, panic_probe as _};
@@ -34,6 +37,9 @@ bind_interrupts!(struct Irqs {
 const WIFI_SSID: &str = env!("WIFI_SSID");
 const WIFI_PSK: &str = env!("WIFI_PSK");
 const TCP_PORT: u16 = parse_port(env!("TCP_PORT"));
+const AUTH_TOKEN: &str = env!("AUTH_TOKEN");
+
+const _: () = assert!(AUTH_TOKEN.len() <= MAX_TOKEN_LEN);
 
 /// Words per DMA block: 512 x 32 bit = 2 KiB = 8192 trits = 1.31 ms of PIO output.
 const BLOCK_WORDS: usize = 512;
@@ -64,6 +70,7 @@ impl Block {
 
 const fn parse_port(s: &str) -> u16 {
     let b = s.as_bytes();
+    assert!(!b.is_empty());
     let mut i = 0;
     let mut v: u32 = 0;
     while i < b.len() {
@@ -72,6 +79,7 @@ const fn parse_port(s: &str) -> u16 {
         assert!(v <= u16::MAX as u32);
         i += 1;
     }
+    assert!(v > 0);
     v as u16
 }
 
@@ -161,6 +169,7 @@ async fn main(spawner: Spawner) {
     };
     while let Err(err) = control.join(WIFI_SSID, join_opts.clone()).await {
         warn!("join failed: {:?}", err);
+        Timer::after_secs(1).await;
     }
     stack.wait_link_up().await;
     stack.wait_config_up().await;
@@ -185,65 +194,126 @@ async fn main(spawner: Spawner) {
 
         let total = stream_connection(&mut socket, &mut tx).await;
         info!("client done: {} bytes = {} trits", total, total * 4);
-        socket.abort();
+        socket.close();
         let _ = socket.flush().await;
     }
 }
 
-/// Copy one TCP connection into DMA blocks. Only word-aligned prefixes are
-/// handed to the PIO; the 0..3 byte remainder is carried into the next block,
-/// so trit alignment never breaks. On EOF the final partial word is zero-padded
-/// (trit 0 = 0b00). Returns bytes received.
-async fn stream_connection(socket: &mut TcpSocket<'_>, tx: &mut Sender<'static, Mutex, Block>) -> usize {
-    let mut total = 0usize;
-    let mut carry = [0u8; BYTES_PER_WORD];
-    let mut carry_len = 0usize;
+/// Read exactly `buf.len()` bytes from `socket`.
+///
+/// Returns `Ok(true)` when filled, `Ok(false)` on a clean EOF before any byte
+/// was read, and `Err(())` on a truncated read or transport error.
+async fn read_exact_or_eof(socket: &mut TcpSocket<'_>, buf: &mut [u8]) -> Result<bool, ()> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        match socket.read(&mut buf[pos..]).await {
+            Ok(0) => {
+                if pos == 0 {
+                    return Ok(false);
+                }
+                warn!("truncated read: expected {} bytes, got {}", buf.len(), pos);
+                return Err(());
+            }
+            Ok(n) => pos += n,
+            Err(e) => {
+                warn!("read: {:?}", e);
+                return Err(());
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Validate and stream framed TCP payloads into DMA blocks.
+///
+/// Each frame must pass strict [`FrameHeader::decode`] validation and optional
+/// constant-time [`protocol::verify_token`] authentication before a single byte
+/// is handed to the PIO. Only word-aligned prefixes are released while a frame
+/// is in progress; the final partial word of each frame is zero-padded
+/// (trit 0 = `0b00`). Returns validated payload bytes emitted.
+async fn stream_connection(socket: &mut TcpSocket<'_>, tx: &mut Sender<'static, Mutex, Block>) -> u64 {
+    let mut total = 0u64;
+    let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
+    let mut tok_buf = [0u8; MAX_TOKEN_LEN];
 
     loop {
-        let block = tx.send().await; // back-pressure: waits for a free block
-        let bytes = block.bytes_mut();
-        bytes[..carry_len].copy_from_slice(&carry[..carry_len]);
-        let mut filled = carry_len;
-        let mut eof = false;
+        match read_exact_or_eof(socket, &mut hdr_buf).await {
+            Ok(false) => return total, // clean EOF on frame boundary
+            Ok(true) => {}
+            Err(()) => return total,
+        }
 
-        // Fill until the block is full or the socket has nothing queued.
-        while filled < BLOCK_BYTES {
-            match socket.read(&mut bytes[filled..]).await {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(n) => {
-                    filled += n;
-                    total += n;
-                    if socket.recv_queue() == 0 {
-                        break; // flush early: low latency for small payloads
-                    }
-                }
-                Err(e) => {
-                    warn!("read: {:?}", e);
-                    eof = true;
-                    break;
+        let header = match FrameHeader::decode(&hdr_buf, MAX_FRAME_BYTES as u32) {
+            Ok(h) => h,
+            Err(e) => {
+                warn!("frame rejected: {:?}", e);
+                return total;
+            }
+        };
+
+        let token_len = header.token_len as usize;
+        if token_len > 0 {
+            match read_exact_or_eof(socket, &mut tok_buf[..token_len]).await {
+                Ok(true) => {}
+                Ok(false) | Err(()) => {
+                    warn!("truncated auth token");
+                    return total;
                 }
             }
         }
 
-        let send_len = if eof {
-            carry_len = 0;
-            wire::pad_to_word(bytes, filled)
-        } else {
-            let aligned = wire::aligned_len(filled);
-            carry_len = filled - aligned;
-            carry[..carry_len].copy_from_slice(&bytes[aligned..filled]);
-            aligned
-        };
-
-        if send_len > 0 {
-            block.len = send_len / BYTES_PER_WORD;
-            tx.send_done();
-        }
-        if eof {
+        if let Err(e) = protocol::verify_token(&tok_buf[..token_len], AUTH_TOKEN.as_bytes()) {
+            warn!("frame auth rejected: {:?}", e);
             return total;
+        }
+
+        let mut remaining = header.payload_len as usize;
+        let mut carry = [0u8; BYTES_PER_WORD];
+        let mut carry_len = 0usize;
+
+        while remaining > 0 {
+            let block = tx.send().await; // back-pressure: waits for a free block
+            let bytes = block.bytes_mut();
+            bytes[..carry_len].copy_from_slice(&carry[..carry_len]);
+            let mut filled = carry_len;
+
+            // Fill until the block is full, the frame ends, or the socket has nothing queued.
+            while filled < BLOCK_BYTES && remaining > 0 {
+                let want = (BLOCK_BYTES - filled).min(remaining);
+                match socket.read(&mut bytes[filled..filled + want]).await {
+                    Ok(0) => {
+                        warn!("truncated frame payload: {} bytes remaining", remaining);
+                        return total;
+                    }
+                    Ok(n) => {
+                        filled += n;
+                        remaining -= n;
+                        total += n as u64;
+                        if socket.recv_queue() == 0 {
+                            break; // flush early: low latency for small payloads
+                        }
+                    }
+                    Err(e) => {
+                        warn!("read: {:?}", e);
+                        return total;
+                    }
+                }
+            }
+
+            let send_len = if remaining == 0 {
+                carry_len = 0;
+                wire::pad_to_word(bytes, filled)
+            } else {
+                let aligned = wire::aligned_len(filled);
+                carry_len = filled - aligned;
+                carry[..carry_len].copy_from_slice(&bytes[aligned..filled]);
+                aligned
+            };
+
+            if send_len > 0 {
+                block.len = send_len / BYTES_PER_WORD;
+                tx.send_done();
+            }
         }
     }
 }

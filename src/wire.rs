@@ -33,6 +33,7 @@ pub enum Slot {
 /// This is the reference model of what the PIO `out pins, 2` instruction does
 /// with a right-shifting OSR: OUT base pin = P rail, base + 1 = N rail.
 pub const fn rails(word: u32, i: usize) -> (bool, bool) {
+    assert!(i < TRITS_PER_WORD, "trit index out of range (0..16)");
     let bits = (word >> (2 * i)) & 0b11;
     (bits & 0b01 != 0, bits & 0b10 != 0)
 }
@@ -55,6 +56,7 @@ pub const fn aligned_len(filled: usize) -> usize {
 /// Zero-pad `buf[..filled]` up to the next word boundary (trit `0` = `0b00`,
 /// zero switching power). Returns the padded length.
 pub fn pad_to_word(buf: &mut [u8], filled: usize) -> usize {
+    assert!(filled <= buf.len(), "filled exceeds buffer length");
     let padded = aligned_len(filled + BYTES_PER_WORD - 1);
     buf[filled..padded].fill(0);
     padded
@@ -111,5 +113,30 @@ mod tests {
         assert_eq!(buf[4], 0xAA);
         assert_eq!(pad_to_word(&mut buf, 4), 4);
         assert_eq!(pad_to_word(&mut buf, 0), 0);
+    }
+
+    #[test]
+    fn pad_to_word_handles_all_remainders() {
+        for rem in 1..BYTES_PER_WORD {
+            let mut buf = [0xFFu8; 8];
+            let padded = pad_to_word(&mut buf, rem);
+            assert_eq!(padded, BYTES_PER_WORD);
+            assert!(buf[..rem].iter().all(|&b| b == 0xFF));
+            assert!(buf[rem..padded].iter().all(|&b| b == 0));
+            assert!(buf[padded..].iter().all(|&b| b == 0xFF));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "trit index out of range")]
+    fn rails_rejects_out_of_range_index() {
+        let _ = rails(0xFFFF_FFFF, TRITS_PER_WORD);
+    }
+
+    #[test]
+    #[should_panic(expected = "filled exceeds buffer length")]
+    fn pad_to_word_rejects_filled_past_buf() {
+        let mut buf = [0u8; 4];
+        let _ = pad_to_word(&mut buf, 5);
     }
 }
