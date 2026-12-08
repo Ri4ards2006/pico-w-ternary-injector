@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host-test:
+    name: Host unit tests & clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: host
+
+      - name: Run host unit tests
+        run: cargo test-host
+
+      - name: Run clippy on host library and tests
+        run: cargo clippy --lib --tests --target x86_64-unknown-linux-gnu -- -D warnings
+
+  firmware-build:
+    name: RP2040 firmware build & clippy
+    runs-on: ubuntu-latest
+    env:
+      WIFI_SSID: ci-test-ssid
+      WIFI_PSK: ci-test-psk
+      TCP_PORT: "7878"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv6m-none-eabi
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: thumbv6m
+
+      - name: Run clippy on RP2040 firmware
+        run: cargo clippy --release -- -D warnings
+
+      - name: Build RP2040 firmware (release)
+        run: cargo build --release
+
+  docs-check:
+    name: Docs & relative link check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify bilingual READMEs, switchers, and relative links
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          readme_en = root / "README.md"
+          readme_zh = root / "README.zh-CN.md"
+
+          for p in (readme_en, readme_zh):
+              if not p.is_file():
+                  sys.exit(f"Missing required doc: {p}")
+
+          en_head = "\n".join(readme_en.read_text(encoding="utf-8").splitlines()[:5])
+          zh_head = "\n".join(readme_zh.read_text(encoding="utf-8").splitlines()[:5])
+          assert "README.zh-CN.md" in en_head, "README.md missing zh-CN language switcher"
+          assert "README.md" in zh_head, "README.zh-CN.md missing English language switcher"
+
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          md_files = [readme_en, readme_zh] + sorted((root / "docs").rglob("*.md"))
+          errors = []
+          for md in md_files:
+              text = md.read_text(encoding="utf-8")
+              # Strip fenced code blocks before scanning links.
+              cleaned = re.sub(r"```.*?```", "", text, flags=re.S)
+              for m in link_re.finditer(cleaned):
+                  target = m.group(1).strip().split()[0]
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  rel = target.split("#", 1)[0]
+                  if not rel:
+                      continue
+                  resolved = (md.parent / rel).resolve()
+                  if not resolved.exists():
+                      errors.append(f"{md}: broken relative link -> {target}")
+
+          if errors:
+              sys.exit("\n".join(errors))
+          print(f"Verified {len(md_files)} markdown files with 0 broken relative links.")
+          PY
